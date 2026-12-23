@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>A PostgreSQL-backed durable workflow execution engine, distributed scheduler, worker runtime, and control plane for TypeScript.</strong>
+  <strong>Durable workflow execution engine, distributed scheduler, and worker runtime built on Bun, TypeScript, and PostgreSQL.</strong>
 </p>
 
 <p align="center">
@@ -103,6 +103,102 @@ bun run db:migrate:dev
 ```bash
 bun run typecheck
 ```
+
+---
+
+## SDK Quickstart (`@durable/sdk`)
+
+`@durable/sdk` is the developer-facing TypeScript SDK for authoring durable workflows, registering metadata with the Control Plane, and executing workflows on workers.
+
+### 1. Initialize the Client
+
+```ts
+import { Orbit } from "@durable/sdk";
+
+export const orbit = new Orbit({
+  apiKey: process.env.ORBIT_API_KEY!,
+  baseUrl: process.env.ORBIT_API_URL ?? "http://localhost:3000",
+  timeoutMs: 30_000,
+});
+```
+
+### 2. Define a Durable Workflow
+
+```ts
+import { z } from "zod";
+import { orbit } from "./orbit";
+
+export const processOrder = orbit.workflow(
+  {
+    id: "process-order",
+    version: 1,
+    name: "Process Customer Order",
+    inputSchema: z.object({
+      orderId: z.string(),
+      amount: z.number().positive(),
+    }),
+  },
+  async ({ input, step, context }) => {
+    const payment = await step.run(
+      "charge-payment",
+      async () =>
+        chargeCard({
+          orderId: input.orderId,
+          amount: input.amount,
+          idempotencyKey: context.idempotencyKey,
+        }),
+      { retries: 3, timeout: "30s" }
+    );
+
+    step.compensate("refund-payment", async () => {
+      await refundCard(payment.chargeId);
+    });
+
+    await step.sleep("wait-before-receipt", "5m");
+
+    await step.emit("order.processed", { orderId: input.orderId });
+
+    return { chargeId: payment.chargeId };
+  }
+);
+```
+
+**Available Step Primitives:**
+- `step.run(id, fn, options)` — Execute and persist a durable step with retries, timeouts, and automatic idempotency keys.
+- `step.sleep(id, duration)` — Durably suspend execution (`"500ms"`, `"10s"`, `"15m"`, `"2h"`, `"1d"`) without holding worker slots.
+- `step.waitForEvent(id, options)` — Pause until a matching external event arrives (with optional timeout and `correlationKey`).
+- `step.emit(event, payload, options)` — Emit an event to Orbit event storage and the transactional outbox.
+- `step.parallel(tasks)` — Run multiple durable steps concurrently with a typed tuple result.
+- `step.compensate(id, fn)` — Register LIFO saga compensation handlers that run automatically if a later step fails.
+- `step.child(id, workflow, input, options)` — Invoke another registered workflow as a durable child run.
+
+### 3. Register, Run Workers & Trigger Runs
+
+```ts
+// Register workflow metadata with the Control Plane
+await orbit.register([processOrder]);
+
+// Register handlers on a Worker (Execution Plane)
+orbit.registerInWorker(worker, [processOrder]);
+await worker.start();
+
+// Trigger a run with idempotency
+const { run } = await orbit.runs.create("process-order", {
+  input: { orderId: "ord_100", amount: 250 },
+  idempotencyKey: "req_ord_100",
+});
+
+// Inspect, cancel, retry, or schedule
+const details = await orbit.runs.get(run.id);
+await orbit.schedules.create({
+  workflowId: "process-order",
+  cronExpression: "0 9 * * 1-5",
+  timezone: "America/New_York",
+  input: { orderId: "ord_daily", amount: 100 },
+});
+```
+
+For full SDK documentation, error classes, and examples, see [packages/sdk/README.md](./packages/sdk/README.md) and [packages/sdk/examples](./packages/sdk/examples).
 
 ---
 
